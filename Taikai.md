@@ -8,6 +8,6 @@
 
 ## 公開メモ
 
+- 公開URL: https://receipt-city.lolipop-now.app
 - 種別: React / Viteの静的Webアプリ
 - データはブラウザ内に保存されます
-
