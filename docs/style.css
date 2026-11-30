@@ -1,0 +1,23 @@
+:root { --ink: #1d4a45; --muted: #5d7a76; --accent: #2e8073; --bg: #f4f8f1; --card: #ffffff; --line: #dbe8e2; }
+@media (prefers-color-scheme: dark) {
+  :root { --ink: #e4f1ed; --muted: #9db8b2; --accent: #6cc3b2; --bg: #0f1f1d; --card: #172a27; --line: #26403b; }
+}
+* { box-sizing: border-box; }
+body { margin: 0; background: var(--bg); color: var(--ink); line-height: 1.8;
+  font-family: -apple-system, BlinkMacSystemFont, "Hiragino Sans", "Hiragino Kaku Gothic ProN", "Noto Sans JP", sans-serif; }
+main { max-width: 720px; margin: 0 auto; padding: 48px 20px 64px; }
+header { display: flex; align-items: center; gap: 16px; margin-bottom: 32px; }
+header img { width: 64px; height: 64px; border-radius: 15px; }
+header h1 { margin: 0; font-size: 1.5rem; }
+header p { margin: 0; color: var(--muted); font-size: .95rem; }
+h2 { font-size: 1.15rem; margin: 36px 0 12px; }
+section, details { background: var(--card); border: 1px solid var(--line); border-radius: 14px; padding: 18px 20px; margin-bottom: 12px; }
+section h3 { margin: 0 0 4px; font-size: 1rem; }
+section p { margin: 0; }
+details summary { cursor: pointer; font-weight: 600; }
+details p { margin: 10px 0 0; }
+a { color: var(--accent); }
+.button { display: inline-block; background: var(--accent); color: #fff; text-decoration: none; font-weight: 600;
+  padding: 12px 22px; border-radius: 999px; margin-top: 8px; }
+@media (prefers-color-scheme: dark) { .button { color: #0f1f1d; } }
+footer { margin-top: 40px; color: var(--muted); font-size: .85rem; display: flex; gap: 16px; flex-wrap: wrap; }
