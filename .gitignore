@@ -40,3 +40,7 @@ Pods/
 *.appex
 *.xcarchive
 *.log
+
+# Large promo / review media (kept locally, too heavy for git)
+ios/ReceiptCityMobile/AppStoreAssets/**/*.mp4
+ios/ReceiptCityMobile/AppStoreAssets/**/*.zip

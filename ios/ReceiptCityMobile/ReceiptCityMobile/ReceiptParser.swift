@@ -85,20 +85,16 @@ enum ReceiptParser {
     }
 
     private static func inferReceiptNumber(text: String) -> String {
-        let patterns = [
-            #"(?:レシート|領収|取引|伝票|No\.?|番号)[^\dA-Z]{0,8}([A-Z0-9\-]{4,})"#,
-            #"(?:登録番号|事業者番号)[^\dA-Z]{0,8}([A-Z0-9\-]{4,})"#
-        ]
-        for pattern in patterns {
-            if let value = firstString(text: text, pattern: pattern) {
-                return value
-            }
-        }
-        return ""
+        // Only numbers that identify one receipt: skip the store's tax registration number,
+        // phone, member and card numbers, and a date printed next to "領収書".
+        let label = #"(?:レシート|領収|取引|伝票|No\.?|(?<!登録|事業者|電話|会員|カード)番号)"#
+        let date = #"20\d{2}\s*[年/.\-]\s*\d{1,2}\s*[月/.\-]\s*\d{1,2}"#
+        let pattern = label + #"[^\dA-Z\n]{0,8}(?!"# + date + #"|T\d{13}|0\d{1,4}-\d{1,4}-\d{3,4})([A-Z0-9\-]{4,})"#
+        return firstString(text: text, pattern: pattern) ?? ""
     }
 
     private static func inferItems(lines: [String], storeName: String) -> [ReceiptItem] {
-        let ignored = ["合計", "小計", "税", "対象", "預", "釣銭", "支払", "現金", "クレジット", "電子マネー", "ポイント", "登録番号", "番号", "TEL", "電話", "領収", "レシート", "No", "NO", "お買上", "請求"]
+        let ignored = ["合計", "小計", "税", "対象", "預", "釣銭", "支払", "現金", "クレジット", "電子マネー", "ポイント", "登録番号", "番号", "TEL", "電話", "領収", "レシート", "No", "NO", "お買上", "請求", "釣"]
         let pattern = #"^(.+?)[\s　]*[¥￥]?\s*([0-9][0-9,\.\s]{0,12}[0-9]|[0-9])\s*(?:円)?$"#
         let regex = try? NSRegularExpression(pattern: pattern)
 
@@ -114,6 +110,8 @@ enum ReceiptParser {
 
             let name = String(line[nameRange]).trimmingCharacters(in: .whitespacesAndNewlines)
             let price = amount(from: String(line[priceRange]))
+            // "丸の内1-2-3" or "18:42" split before their last number are addresses, dates or times.
+            if let last = name.last, "-:/.,年月日".contains(last) { return nil }
             let category = inferCategory(storeName: storeName, items: [], memo: name)
             guard price > 0,
                   price <= 999_999,
@@ -145,7 +143,9 @@ enum ReceiptParser {
     }
 
     private static func inferTax(text: String) -> Int {
-        firstAmount(text: text, pattern: #"(?:消費税|税額|内税|外税)[^\d¥￥]*[¥￥]?\s*([0-9][0-9,]{0,7})"#) ?? 0
+        // Drop rates such as "(8%)" so they are not read as the tax amount.
+        let withoutRates = text.replacingOccurrences(of: #"[(（]?\s*[0-9]{1,2}\s*[%％]\s*[)）]?"#, with: " ", options: .regularExpression)
+        return firstAmount(text: withoutRates, pattern: #"(?:消費税|税額|内税|外税)[^\d¥￥]*[¥￥]?\s*([0-9][0-9,]{0,7})"#) ?? 0
     }
 
     private static func inferPayment(text: String) -> String {
@@ -323,15 +323,8 @@ enum ReceiptParser {
             .replacingOccurrences(of: "￥", with: "")
     }
 
+    /// NFKC: full-width letters, digits and symbols become ASCII, half-width katakana becomes full-width.
     private static func normalize(_ text: String) -> String {
-        let halfWidth = text.applyingTransform(.fullwidthToHalfwidth, reverse: false) ?? text
-        return String(halfWidth.map { character in
-            guard let scalar = character.unicodeScalars.first else { return character }
-            let value = scalar.value
-            if value >= 0xFF10 && value <= 0xFF19 {
-                return Character(UnicodeScalar(value - 0xFEE0)!)
-            }
-            return character
-        })
+        text.precomposedStringWithCompatibilityMapping
     }
 }

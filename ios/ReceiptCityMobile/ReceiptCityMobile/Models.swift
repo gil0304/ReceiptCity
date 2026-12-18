@@ -170,10 +170,13 @@ struct ReceiptRecord: Identifiable, Codable, Hashable {
     var items: [ReceiptItem]
     var rawOCRText: String
     var memo: String?
+    var imageFileName: String?
 }
 
 struct ReceiptDraft: Identifiable, Hashable {
     var id = UUID()
+    /// Set when the draft edits an existing record instead of creating a new one.
+    var recordID: UUID?
     var image: UIImage?
     var rawOCRText: String
     var storeName: String

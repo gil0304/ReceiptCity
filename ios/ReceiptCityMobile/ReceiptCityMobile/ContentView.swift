@@ -4,46 +4,80 @@ import VisionKit
 
 struct ContentView: View {
     @EnvironmentObject private var store: ReceiptCityStore
+    @EnvironmentObject private var premium: PremiumStore
+    @StateObject private var lookStore = CityLookStore()
+    @StateObject private var liveSky = LiveSkyStore()
+    @AppStorage("hasOnboarded") private var hasOnboarded = false
+
     @State private var pickerSource: UIImagePickerController.SourceType?
     @State private var isShowingScanner = false
     @State private var draft: ReceiptDraft?
     @State private var isReading = false
-    @State private var alertTitle = "読み取りエラー"
+    @State private var alertTitle = ""
     @State private var errorMessage: String?
-    @State private var cameraZoom: CGFloat = 1.0
+    @State private var cameraResetToken = 0
+    @State private var isShowingRecords = false
+    @State private var isShowingSettings = false
+    @State private var isShowingPaywall = false
+    @State private var isShowingUpgradeCard = false
+    @State private var opensPaywallAfterCard = false
+    @State private var shareImage: ShareItem?
+    @State private var snapshotter = CitySnapshotter()
+    @State private var isShowingCustomize = false
+    @State private var isShowingMovie = false
+    @State private var sceneRefresh = 0
+
+    private var look: CityLook {
+        #if DEBUG
+        if let demo = ScreenshotDemo.look { return demo }
+        #endif
+        return lookStore.effective(isPremium: premium.isActive)
+    }
+
+    /// The live sky is a Premium feature (or being tried in the customize sheet).
+    private var environment: CityEnvironment {
+        #if DEBUG
+        if let demo = ScreenshotDemo.environment { return demo }
+        #endif
+        return premium.isActive || lookStore.preview != nil ? liveSky.environment(for: look) : .standard
+    }
 
     var body: some View {
-        ZStack(alignment: .bottom) {
+        ZStack {
             CitySceneView(
                 city: store.city,
                 selectedCategory: store.selectedBuilding?.category,
-                cameraZoom: cameraZoom,
+                cameraResetToken: cameraResetToken,
+                environment: environment,
+                look: look,
+                refreshToken: sceneRefresh,
+                snapshotter: snapshotter,
                 onSelect: { category in
                     store.selectedBuilding = store.city.buildings.first(where: { $0.category == category })
                 }
             )
             .ignoresSafeArea()
 
-            VStack(spacing: 12) {
-                topStatus
+            VStack(spacing: 10) {
+                topBar
                 Spacer()
-                bottomPanel
+                if let selected = store.selectedBuilding {
+                    BuildingChip(building: selected) { store.selectedBuilding = nil }
+                        .transition(.move(edge: .bottom).combined(with: .opacity))
+                } else if store.monthReceipts.isEmpty {
+                    Text("レシートを撮ると街が育ちます")
+                        .font(.footnote.weight(.semibold))
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 8)
+                        .glassEffect(in: .capsule)
+                }
+                actionBar
             }
             .padding(.horizontal, 16)
-            .padding(.top, 12)
-            .padding(.bottom, 18)
-
-            VStack {
-                Spacer()
-                HStack {
-                    Spacer()
-                    zoomControls
-                }
-                .padding(.trailing, 16)
-                .padding(.bottom, 230)
-            }
+            .padding(.top, 8)
+            .padding(.bottom, 12)
+            .animation(.snappy, value: store.selectedBuilding)
         }
-        .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(Color(red: 0.82, green: 0.93, blue: 0.94).ignoresSafeArea())
         .sheet(item: Binding(
             get: { pickerSource.map(PickerRoute.init(sourceType:)) },
@@ -53,7 +87,7 @@ struct ContentView: View {
                 sourceType: route.sourceType,
                 onImage: { image in
                     pickerSource = nil
-                    readReceipt(image)
+                    readReceipt([image])
                 },
                 onCancel: { pickerSource = nil }
             )
@@ -68,27 +102,64 @@ struct ContentView: View {
                 onCancel: { isShowingScanner = false },
                 onError: { error in
                     isShowingScanner = false
-                    alertTitle = "読み取りエラー"
-                    errorMessage = error.localizedDescription
+                    showAlert("読み取りエラー", error.localizedDescription)
                 }
             )
             .ignoresSafeArea()
         }
         .sheet(item: $draft) { draft in
-            ReceiptConfirmationSheet(
-                draft: draft,
-                onCancel: { self.draft = nil },
-                onSave: { confirmed in
-                    switch store.save(confirmed) {
-                    case .saved:
-                        self.draft = nil
-                    case .duplicated:
-                        self.draft = nil
-                        alertTitle = "登録済み"
-                        errorMessage = "同じレシートがすでに街に反映されています。"
+            ReceiptConfirmationSheet(draft: draft, onCancel: { self.draft = nil }) { confirmed in
+                switch store.save(confirmed) {
+                case .saved:
+                    self.draft = nil
+                    if !premium.isActive, UpgradePrompt.registerReceipt() {
+                        suggestPremium()
                     }
+                case .duplicated:
+                    self.draft = nil
+                    showAlert("登録済み", "同じレシートがすでにあります。")
                 }
+            }
+        }
+        .sheet(isPresented: $isShowingRecords) { RecordsView() }
+        .sheet(isPresented: $isShowingSettings) { SettingsView() }
+        .sheet(isPresented: $isShowingCustomize) {
+            CityCustomizeView(initial: look)
+                .environmentObject(lookStore)
+                .environmentObject(liveSky)
+        }
+        .fullScreenCover(isPresented: $isShowingMovie, onDismiss: { sceneRefresh += 1 }) {
+            CityMovieView(receipts: store.receipts, look: look)
+        }
+        .task(id: liveSky.now) {
+            if look.liveTime, look.liveWeather, premium.isActive || lookStore.preview != nil {
+                await liveSky.refreshWeather()
+            }
+        }
+        .sheet(isPresented: $isShowingPaywall) { PaywallView() }
+        #if DEBUG
+        .task { openScreenshotScreen() }
+        #endif
+        .sheet(isPresented: $isShowingUpgradeCard, onDismiss: {
+            if opensPaywallAfterCard {
+                opensPaywallAfterCard = false
+                isShowingPaywall = true
+            }
+        }) {
+            UpgradeCard(
+                onOpen: {
+                    opensPaywallAfterCard = true
+                    isShowingUpgradeCard = false
+                },
+                onLater: { isShowingUpgradeCard = false }
             )
+        }
+        .sheet(item: $shareImage) { item in
+            ActivityView(items: [item.image])
+                .presentationDetents([.medium, .large])
+        }
+        .fullScreenCover(isPresented: Binding(get: { !hasOnboarded }, set: { hasOnboarded = !$0 })) {
+            OnboardingView { hasOnboarded = true }
         }
         .alert(alertTitle, isPresented: Binding(
             get: { errorMessage != nil },
@@ -102,75 +173,99 @@ struct ContentView: View {
             if isReading {
                 ZStack {
                     Color.black.opacity(0.28).ignoresSafeArea()
-                    VStack(spacing: 14) {
-                        ProgressView()
-                            .controlSize(.large)
-                            .tint(.white)
-                        Text("レシートを解析しています")
-                            .font(.headline)
-                            .foregroundStyle(.white)
+                    ProgressView()
+                        .controlSize(.large)
+                        .tint(.white)
+                        .padding(28)
+                        .glassEffect(in: .rect(cornerRadius: 22))
+                        .accessibilityLabel("読み取り中")
+                }
+            }
+        }
+    }
+
+    #if DEBUG
+    private func openScreenshotScreen() {
+        switch ScreenshotDemo.screen {
+        case "records": isShowingRecords = true
+        case "customize": isShowingCustomize = true
+        case "paywall": isShowingPaywall = true
+        case "confirm": draft = ScreenshotDemo.draft
+        default: break
+        }
+    }
+    #endif
+
+    // MARK: - Top bar
+
+    private var topBar: some View {
+        GlassEffectContainer(spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 8) {
+                    monthSwitcher
+                    Spacer()
+                    CircleButton(symbol: "square.and.arrow.up", label: "街を共有") { shareCity() }
+                    CircleButton(symbol: "list.bullet", label: "記録") { isShowingRecords = true }
+                    CircleButton(symbol: "gearshape", label: "設定") { isShowingSettings = true }
+                }
+                HStack(spacing: 8) {
+                    HStack(alignment: .firstTextBaseline, spacing: 10) {
+                        Text(yen(store.city.totalAmount))
+                            .font(.title3.bold().monospacedDigit())
+                        Text("Lv \(store.city.level)")
+                            .font(.subheadline.weight(.semibold))
+                            .foregroundStyle(.secondary)
                     }
-                    .padding(24)
-                    .background(.ultraThinMaterial, in: RoundedRectangle(cornerRadius: 18, style: .continuous))
+                    .padding(.horizontal, 14)
+                    .padding(.vertical, 8)
+                    .glassEffect(in: .capsule)
+                    .accessibilityElement(children: .combine)
+                    Spacer()
+                    CircleButton(symbol: "film", label: "街のムービー") { isShowingMovie = true }
+                    CircleButton(symbol: "paintpalette", label: "街のカスタマイズ") { isShowingCustomize = true }
+                    CircleButton(symbol: "scope", label: "視点を戻す") { cameraResetToken += 1 }
                 }
             }
         }
     }
 
-    private var topStatus: some View {
-        VStack(spacing: 8) {
-            HStack(spacing: 8) {
-                Button {
-                    store.moveMonth(by: -1)
-                } label: {
-                    Image(systemName: "chevron.left")
-                        .frame(width: 34, height: 34)
-                }
-                .buttonStyle(.plain)
-                .background(.regularMaterial, in: Circle())
+    private var monthSwitcher: some View {
+        let canGoForward = store.displayMonth < store.currentMonth
 
-                Text(monthTitle(store.displayMonth))
-                    .font(.subheadline.bold())
-                    .lineLimit(1)
-                    .minimumScaleFactor(0.82)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 9)
-                    .background(.regularMaterial, in: Capsule())
-
-                Button {
-                    store.moveMonth(by: 1)
-                } label: {
-                    Image(systemName: "chevron.right")
-                        .frame(width: 34, height: 34)
-                }
-                .buttonStyle(.plain)
-                .background(.regularMaterial, in: Circle())
+        return HStack(spacing: 2) {
+            Button {
+                if let previous = store.month(offsetBy: -1) { store.show(month: previous) }
+            } label: {
+                Image(systemName: "chevron.left")
+                    .font(.footnote.weight(.bold))
+                    .frame(width: 34, height: 36)
             }
+            .accessibilityLabel("前の月")
 
+            Text(monthTitle(store.displayMonth))
+                .font(.subheadline.bold().monospacedDigit())
+                .lineLimit(1)
+                .fixedSize()
+
+            Button {
+                if let next = store.month(offsetBy: 1) { store.show(month: next) }
+            } label: {
+                Image(systemName: "chevron.right")
+                    .font(.footnote.weight(.bold))
+                    .frame(width: 34, height: 36)
+            }
+            .disabled(!canGoForward)
+            .accessibilityLabel("次の月")
+        }
+        .buttonStyle(.plain)
+        .glassEffect(.regular.interactive(), in: .capsule)
+    }
+
+    // MARK: - Actions
+
+    private var actionBar: some View {
+        GlassEffectContainer(spacing: 10) {
             HStack(spacing: 10) {
-                StatusPill(title: "街Lv", value: "\(store.city.level)")
-                StatusPill(title: "月合計", value: yen(store.city.totalAmount))
-                StatusPill(title: "住民", value: "\(store.city.population)人")
-            }
-        }
-    }
-
-    private var bottomPanel: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            VStack(alignment: .leading, spacing: 4) {
-                Text(store.city.cityType)
-                    .font(.title2.bold())
-                Text(store.city.residentComment)
-                    .font(.subheadline)
-                    .foregroundStyle(.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-
-            if let selected = store.selectedBuilding {
-                BuildingSummary(building: selected)
-            }
-
-            HStack(spacing: 12) {
                 Button {
                     if VNDocumentCameraViewController.isSupported {
                         isShowingScanner = true
@@ -179,71 +274,48 @@ struct ContentView: View {
                     }
                 } label: {
                     Label("撮影", systemImage: "camera.fill")
-                        .frame(maxWidth: .infinity)
+                        .font(.headline)
+                        .frame(maxWidth: .infinity, minHeight: 34)
                 }
-                .buttonStyle(PrimaryMobileButtonStyle())
+                .buttonStyle(.glassProminent)
 
-                Button {
-                    pickerSource = .photoLibrary
-                } label: {
-                    Label("写真", systemImage: "photo.fill")
-                        .frame(maxWidth: .infinity)
+                Button { pickerSource = .photoLibrary } label: {
+                    Image(systemName: "photo.on.rectangle")
+                        .font(.headline)
+                        .frame(width: 34, height: 34)
                 }
-                .buttonStyle(SecondaryMobileButtonStyle())
+                .buttonStyle(.glass)
+                .accessibilityLabel("写真から読み取る")
 
-                Button {
-                    draft = ReceiptExtractionService.manualDraft()
-                } label: {
-                    Label("手入力", systemImage: "square.and.pencil")
-                        .frame(maxWidth: .infinity)
+                Button { draft = ReceiptExtractionService.manualDraft() } label: {
+                    Image(systemName: "square.and.pencil")
+                        .font(.headline)
+                        .frame(width: 34, height: 34)
                 }
-                .buttonStyle(SecondaryMobileButtonStyle())
+                .buttonStyle(.glass)
+                .accessibilityLabel("手入力")
+            }
+            .controlSize(.large)
+        }
+    }
+
+    /// Shows the Premium card once the confirmation sheet has closed and the city has visibly grown.
+    private func suggestPremium() {
+        Task {
+            try? await Task.sleep(for: .seconds(1.6))
+            guard draft == nil, !isReading, !premium.isActive else { return }
+            isShowingUpgradeCard = true
+        }
+    }
+
+    private func shareCity() {
+        store.selectedBuilding = nil
+        // Let the highlight disappear before taking the picture.
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.1) {
+            if let image = snapshotter.snapshot() {
+                shareImage = ShareItem(image: image)
             }
         }
-        .padding(18)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 24, style: .continuous))
-        .shadow(color: .black.opacity(0.16), radius: 24, y: 12)
-    }
-
-    private var zoomControls: some View {
-        VStack(spacing: 10) {
-            Button {
-                changeZoom(by: 0.16)
-            } label: {
-                Image(systemName: "plus.magnifyingglass")
-                    .font(.title3.weight(.semibold))
-                    .frame(width: 46, height: 46)
-            }
-
-            Button {
-                cameraZoom = 1.0
-            } label: {
-                Image(systemName: "arrow.counterclockwise")
-                    .font(.title3.weight(.semibold))
-                    .frame(width: 46, height: 46)
-            }
-
-            Button {
-                changeZoom(by: -0.16)
-            } label: {
-                Image(systemName: "minus.magnifyingglass")
-                    .font(.title3.weight(.semibold))
-                    .frame(width: 46, height: 46)
-            }
-        }
-        .buttonStyle(.plain)
-        .foregroundStyle(Color(red: 0.12, green: 0.18, blue: 0.16))
-        .padding(8)
-        .background(.regularMaterial, in: Capsule())
-        .shadow(color: .black.opacity(0.10), radius: 14, y: 7)
-    }
-
-    private func readReceipt(_ image: UIImage) {
-        readReceipt([image])
-    }
-
-    private func changeZoom(by delta: CGFloat) {
-        cameraZoom = min(1.6, max(0.65, cameraZoom + delta))
     }
 
     private func readReceipt(_ images: [UIImage]) {
@@ -252,19 +324,17 @@ struct ContentView: View {
         Task {
             do {
                 let text = try await OCRService.recognizeText(in: images)
-                let parsed = await ReceiptExtractionService.extract(from: text, image: firstImage)
-                await MainActor.run {
-                    draft = parsed
-                    isReading = false
-                }
+                draft = await ReceiptExtractionService.extract(from: text, image: firstImage)
             } catch {
-                await MainActor.run {
-                    alertTitle = "読み取りエラー"
-                    errorMessage = error.localizedDescription
-                    isReading = false
-                }
+                showAlert("読み取りエラー", error.localizedDescription)
             }
+            isReading = false
         }
+    }
+
+    private func showAlert(_ title: String, _ message: String) {
+        alertTitle = title
+        errorMessage = message
     }
 }
 
@@ -273,150 +343,73 @@ private struct PickerRoute: Identifiable {
     var sourceType: UIImagePickerController.SourceType
 }
 
-private struct StatusPill: View {
-    var title: String
-    var value: String
+private struct ShareItem: Identifiable {
+    let id = UUID()
+    var image: UIImage
+}
+
+struct CircleButton: View {
+    var symbol: String
+    var label: String
+    var action: () -> Void
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 2) {
-            Text(title)
-                .font(.caption.bold())
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.headline.bold())
-                .lineLimit(1)
-                .minimumScaleFactor(0.75)
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.body.weight(.semibold))
+                .frame(width: 40, height: 40)
+                .glassEffect(.regular.interactive(), in: .circle)
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(.horizontal, 14)
-        .padding(.vertical, 12)
-        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .buttonStyle(.plain)
+        .accessibilityLabel(label)
     }
 }
 
-private struct BuildingSummary: View {
+private struct BuildingChip: View {
     var building: BuildingModel
+    var onClose: () -> Void
 
     var body: some View {
         HStack(spacing: 12) {
-            Circle()
-                .fill(building.category.color)
-                .frame(width: 38, height: 38)
-                .overlay(Text(building.category.shortName).font(.caption.bold()).foregroundStyle(.white))
+            CategoryBadge(category: building.category, size: 36)
             VStack(alignment: .leading, spacing: 2) {
                 Text(building.name)
                     .font(.headline)
-                Text("\(building.category.areaName) / Lv.\(building.level) / \(building.relatedCount)回")
+                Text("\(building.category.name) · \(building.relatedCount)件")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
             Spacer()
             Text(yen(building.relatedAmount))
-                .font(.subheadline.bold())
+                .font(.headline.monospacedDigit())
+            Button(action: onClose) {
+                Image(systemName: "xmark")
+                    .font(.caption.weight(.bold))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 28, height: 28)
+            }
+            .buttonStyle(.plain)
+            .accessibilityLabel("閉じる")
         }
         .padding(12)
-        .background(Color.white.opacity(0.56), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
+        .glassEffect(in: .rect(cornerRadius: 22))
     }
 }
 
-private struct ReceiptConfirmationSheet: View {
-    @State private var editable: ReceiptDraft
-    var onCancel: () -> Void
-    var onSave: (ReceiptDraft) -> Void
-
-    init(draft: ReceiptDraft, onCancel: @escaping () -> Void, onSave: @escaping (ReceiptDraft) -> Void) {
-        _editable = State(initialValue: draft)
-        self.onCancel = onCancel
-        self.onSave = onSave
-    }
+struct CategoryBadge: View {
+    var category: ExpenseCategory
+    var size: CGFloat = 30
 
     var body: some View {
-        NavigationStack {
-            Form {
-                if let image = editable.image {
-                    Section {
-                        Image(uiImage: image)
-                            .resizable()
-                            .scaledToFit()
-                            .frame(maxHeight: 220)
-                            .clipShape(RoundedRectangle(cornerRadius: 14, style: .continuous))
-                    }
-                }
-
-                Section("読み取り内容") {
-                    DatePicker("購入日時", selection: $editable.purchasedAt)
-                    TextField("店名", text: $editable.storeName)
-                    TextField("合計金額", value: $editable.totalAmount, format: .number)
-                        .keyboardType(.numberPad)
-                    Picker("カテゴリ", selection: $editable.category) {
-                        ForEach(ExpenseCategory.allCases) { category in
-                            Text(category.name).tag(category)
-                        }
-                    }
-                    TextField("メモ", text: $editable.memo, axis: .vertical)
-                }
-
-                Section("街への反映") {
-                    HStack {
-                        Circle()
-                            .fill(editable.category.color)
-                            .frame(width: 34, height: 34)
-                            .overlay(Text(editable.category.shortName).font(.caption.bold()).foregroundStyle(.white))
-                        VStack(alignment: .leading) {
-                            Text(editable.category.areaName)
-                                .font(.headline)
-                            Text(impactText(for: editable))
-                                .font(.caption)
-                                .foregroundStyle(.secondary)
-                        }
-                    }
-                }
-            }
-            .navigationTitle(editable.rawOCRText.isEmpty ? "手入力" : "確認")
-            .toolbar {
-                ToolbarItem(placement: .cancellationAction) {
-                    Button("破棄", role: .cancel, action: onCancel)
-                }
-                ToolbarItem(placement: .confirmationAction) {
-                    Button("街に反映") {
-                        onSave(editable)
-                    }
-                    .fontWeight(.bold)
-                    .disabled(editable.totalAmount <= 0)
-                }
-            }
-        }
-        .presentationDetents([.large])
-    }
-
-    private func impactText(for draft: ReceiptDraft) -> String {
-        if draft.totalAmount >= 10_001 { return "ランドマーク候補として街に残ります。" }
-        if draft.totalAmount >= 5_001 { return "大型施設として区画が発展します。" }
-        if draft.totalAmount >= 1_501 { return "中型施設が増えます。" }
-        if draft.totalAmount >= 501 { return "小型店舗が増えます。" }
-        return "小さな看板やベンチが増えます。"
-    }
-}
-
-private struct PrimaryMobileButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.headline.bold())
-            .foregroundStyle(.white)
-            .padding(.vertical, 15)
-            .background(Color(red: 0.18, green: 0.50, blue: 0.45), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .opacity(configuration.isPressed ? 0.82 : 1)
-    }
-}
-
-private struct SecondaryMobileButtonStyle: ButtonStyle {
-    func makeBody(configuration: Configuration) -> some View {
-        configuration.label
-            .font(.headline.bold())
-            .foregroundStyle(Color(red: 0.13, green: 0.20, blue: 0.17))
-            .padding(.vertical, 15)
-            .background(Color.white.opacity(0.82), in: RoundedRectangle(cornerRadius: 16, style: .continuous))
-            .opacity(configuration.isPressed ? 0.72 : 1)
+        Circle()
+            .fill(category.color)
+            .frame(width: size, height: size)
+            .overlay(
+                Text(category.shortName)
+                    .font(.system(size: size * 0.4, weight: .bold))
+                    .foregroundStyle(.white)
+            )
+            .accessibilityHidden(true)
     }
 }
 
@@ -431,6 +424,6 @@ func yen(_ value: Int) -> String {
 func monthTitle(_ date: Date) -> String {
     let formatter = DateFormatter()
     formatter.locale = Locale(identifier: "ja_JP")
-    formatter.dateFormat = "yyyy年M月の街"
+    formatter.dateFormat = "yyyy年M月"
     return formatter.string(from: date)
 }
